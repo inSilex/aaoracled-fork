@@ -1,5 +1,13 @@
 # AGENTS.md — aaoracled
 
+> **PORT NOTE (session 3):** This file is a verbatim copy of upstream
+> `aaoracled`'s AGENTS.md, kept for its Ghidra/Frida offset-derivation
+> procedures. Everything below describes **upstream's** target (iPad5,1 /
+> 15.8.8 / 19H422 — offsets such as `0x1c32d1244`). The offsets **derived
+> for this port** (iPad7,5 / 19H12) are the authoritative ones and live in
+> `PORTING-NOTES.md` §3.4 and the `#define`s in `Tweak.x` — do **not**
+> reuse the 19H422 values below on this port.
+
 Instructions for an LLM agent working in this repository: what this project
 is, the rules to follow, how the code is organized, and how to use the
 Ghidra/Frida tooling to find and validate the offsets the tweak depends on.

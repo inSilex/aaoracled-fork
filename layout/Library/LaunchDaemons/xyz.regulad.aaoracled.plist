@@ -1,16 +1,30 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Plain rootless-style path: roothide's dpkg trigger rewrites this to the
-	     jbroot-absolute path at install time (confirmed pattern, see
-	     re.frida.server.plist: Program becomes jbroot-absolute, ProgramArguments[0]
-	     stays plain, and a __Patched marker is added). -->
+	<!-- PORT: written for the DEFAULT rootless palera1n build, where theos'
+	     rootless scheme relocates the package under /var/jb and launchd
+	     (patched by the palera1n rootless bootstrap) scans
+	     /var/jb/Library/LaunchDaemons.
+
+	     The Program/ProgramArguments strings below use the /var/jb-absolute
+	     spelling directly rather than relying on an install-time rewrite —
+	     do NOT assume theos relocates strings inside plist contents; verify
+	     the installed file after `apt install` (see PORTING-NOTES.md
+	     §Install):
+
+	       plutil -p /var/jb/Library/LaunchDaemons/xyz.regulad.aaoracled.plist
+
+	     If it shows /var/jb/usr/local/bin/aaoracled and the binary really is
+	     there, you're correct. For a rootful build, build_and_sign.sh seds
+	     this plist to the plain /usr/local/bin spelling and the deb lands in
+	     /Library/LaunchDaemons instead. -->
 	<key>Program</key>
-	<string>/usr/local/bin/aaoracled</string>
+	<string>/var/jb/usr/local/bin/aaoracled</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/usr/local/bin/aaoracled</string>
+		<string>/var/jb/usr/local/bin/aaoracled</string>
 	</array>
 	<key>Label</key>
 	<string>xyz.regulad.aaoracled</string>
@@ -23,8 +37,8 @@
 	<key>ThrottleInterval</key>
 	<integer>5</integer>
 	<key>StandardOutPath</key>
-	<string>/tmp/aaoracled.log</string>
+	<string>/var/tmp/aaoracled.log</string>
 	<key>StandardErrorPath</key>
-	<string>/tmp/aaoracled.log</string>
+	<string>/var/tmp/aaoracled.log</string>
 </dict>
 </plist>

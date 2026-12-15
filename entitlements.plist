@@ -26,11 +26,15 @@
 	<key>get-task-allow</key>
 	<true/>
 
-	<!-- Required by roothide or a standalone (non-app-bundle) binary is killed
-	     at launch / runs sandboxed-containerized: its file writes land in a
-	     private container and dyld is denied access to jbroot libraries. See
-	     ~/repositories/geoshim/cli/entitlements.plist for the prior-art source
-	     of this exact set.
+	<!-- Required for a standalone (non-app-bundle) binary on these jailbreaks:
+	     without them the binary is killed at launch or runs
+	     sandboxed-containerized (its file writes land in a private container).
+	     Upstream wording: "Required by roothide" — on plain palera1n the same
+	     set is what the rootless bootstrap's AMFI/sandbox posture expects for
+	     an ad-hoc-signed daemon (the no-sandbox/storage keys are
+	     platform-class entitlements; whether palera1n's AMFI accepts them
+	     unmodified is a MUST-VERIFY item — see PORTING-NOTES.md §Daemon
+	     launch). Prior-art source: ~/repositories/geoshim/cli/entitlements.plist.
 	     NOTE (2026-09-07): platform-application deliberately OMITTED here —
 	     hypothesis under test: DCAppAttestService.isSupported returns NO for
 	     platform binaries (App Attest is a third-party-app proof; a platform

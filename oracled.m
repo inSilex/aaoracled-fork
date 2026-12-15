@@ -55,6 +55,16 @@
 
 static const int kPort = 8181;
 
+// PORT (ios15): in-memory keyId -> {appId, environment} registry, populated
+// at mint time and consumed by attest/assert when the keychain-label listing
+// is unavailable. The listing runs through one of the four offset-gated
+// devicecheckd hooks (getAllCredentialKeychainLabels), now ENABLED because
+// the 19H12 offsets are derived (PORTING-NOTES.md §7/§8) and consulted
+// FIRST, so a resolved offset always wins. The registry is the per-process
+// fallback: a daemon restart forgets keys minted before it — recreate the
+// key, and the active label listing covers keys minted while the daemon runs.
+static NSMutableDictionary<NSString *, NSDictionary *> *gOracledKeyRegistry;
+
 // `isSupported` is deliberately NOT reported or consulted anywhere here.
 //
 // It answers for THIS process, and this process is a bare binary with no
@@ -74,27 +84,37 @@ static NSString *const kOwnLabel = @"xyz.regulad.aaoracled (no fixed App ID — 
 
 #pragma mark - devicecheckd forge-identity protocol (see Tweak.x)
 
-// Uses the SAME kOracledForgePath macro (jbroot()-resolved) as the tweak's
-// OracledForcedAppID() reader, via the shared header imported above. This
-// used to be a locally-duplicated plain-literal path here, which silently
-// drifted out of sync when the read side was fixed to resolve through
-// jbroot() (2026-09-07) — oracled kept writing the pre-jbroot literal path,
-// so every write landed at a DIFFERENT file than devicecheckd ever read,
-// making every forge attempt since that fix a silent no-op (discovered
-// 2026-09-08 by hooking OracledForcedAppID() itself with Frida and seeing it
-// return nil on every call despite setForgeAppId() having just run). Single
-// source of truth now — no more duplicate constant to drift.
+// PORT: two backends, in priority order (see OracledCompat.h):
+//   1. XPC-sentinel (always): the forced identity rides through the SAME
+//      appAttestationAssert XPC call the daemon already makes, as a sentinel
+//      keyId. devicecheckd's sandbox is never involved — no file, no grant.
+//      This is what makes the port work on plain palera1n, which has no
+//      libSandy/sandyd to grant the sandboxed daemon a file read.
+//   2. File backend (roothide-scheme builds only, -DORACLED_FORGE_FILE):
+//      upstream's mechanism, mirrored alongside the sentinel so a roothide
+//      install behaves exactly like the upstream package.
+//
+// Forward declarations — the implementations live below the DCAppAttestService
+// wrapper section because they need dcAssert().
+static BOOL OracledForgeSentinelSet(NSString *appId, NSString *environment);
+static void OracledForgeSentinelClear(void);
 
 // Tells the injected devicecheckd tweak which App ID to present for the NEXT
 // call. Cleared immediately after so an un-forged process elsewhere on the
-// device isn't affected by a stale override.
+// device isn't affected by a stale override (same global-and-unscoped
+// caveat as upstream — arm and clear bracket exactly one operation).
 static void setForgeAppId(NSString *appId, NSString *environment) {
-    // Written as a binary plist (see OracledDCCommon.h for the key names and
-    // for why the path keeps its historical `.txt` spelling). Binary rather
-    // than XML purely so a partially-flushed file cannot look like a valid
-    // document with a plausible-but-wrong value in it — a truncated binary
-    // plist fails to parse outright, and the reader treats that as "no
-    // override", which is the safe direction.
+    BOOL ok = OracledForgeSentinelSet(appId, environment);
+    if (!ok) {
+        NSLog(@"[aaoracled] FATAL: sentinel forge-set failed — the call that "
+              @"follows would run UNFORGED");
+    }
+#ifdef ORACLED_FORGE_FILE
+    // Upstream file backend. Uses the SAME kOracledForgePath macro
+    // (jbroot()-resolved) as the tweak's OracledForcedAppID() reader, via the
+    // shared header imported above — single source of truth, no duplicated
+    // literal to drift out of sync (that drift cost upstream a full day;
+    // see upstream comments).
     NSError *err = nil;
     NSData *data = [NSPropertyListSerialization
         dataWithPropertyList:@{ kOracledForgeKeyAppID: appId,
@@ -117,9 +137,13 @@ static void setForgeAppId(NSString *appId, NSString *environment) {
         return;
     }
     chmod(kOracledForgePath.UTF8String, 0666);
+#endif
 }
 static void clearForgeAppId(void) {
+    OracledForgeSentinelClear();
+#ifdef ORACLED_FORGE_FILE
     [NSFileManager.defaultManager removeItemAtPath:kOracledForgePath error:nil];
+#endif
 }
 
 #pragma mark - Synchronous DCAppAttestService wrappers
@@ -157,6 +181,50 @@ static NSData *dcAssert(NSString *keyId, NSData *cdh, NSError **outErr) {
     dispatch_semaphore_wait(s, DISPATCH_TIME_FOREVER);
     if (outErr) *outErr = err;
     return asrt;
+}
+
+#pragma mark - XPC-sentinel forge backend (PORT)
+
+// Defined in the HTTP-plumbing section below; forward-declared so the
+// sentinel helpers can report errors through the same full dump.
+static NSString *fullErrorDump(NSError *e);
+
+// Arms the tweak's in-memory forced identity through the existing
+// appAttestationAssert channel. clientDataHash is irrelevant to the
+// sentinel (the tweak answers before touching it) — 32 zero bytes, same as
+// the upstream list/delete sentinels do.
+static BOOL OracledForgeSentinelSet(NSString *appId, NSString *environment) {
+    NSError *jsonErr = nil;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:
+        @{ kOracledForgeKeyAppID: appId, kOracledForgeKeyEnvironment: environment }
+        options:0 error:&jsonErr];
+    if (!json) {
+        NSLog(@"[aaoracled] sentinel forge-set: JSON serialization failed: %@", jsonErr);
+        return NO;
+    }
+    NSString *sentinel = [kOracledSetForgePrefix
+        stringByAppendingString:[json base64EncodedStringWithOptions:0]];
+    NSData *dummyHash = [NSMutableData dataWithLength:32];
+    NSError *err = nil;
+    NSData *result = dcAssert(sentinel, dummyHash, &err);
+    if (!result) {
+        NSLog(@"[aaoracled] sentinel forge-set FAILED: %@", fullErrorDump(err));
+        return NO;
+    }
+    return YES;
+}
+
+static void OracledForgeSentinelClear(void) {
+    NSData *dummyHash = [NSMutableData dataWithLength:32];
+    NSError *err = nil;
+    NSData *result = dcAssert(kOracledClearForgeSentinel, dummyHash, &err);
+    if (!result) {
+        // Not fatal by itself (the tweak also stands down on any malformed
+        // arm), but a stale armed identity is a real hazard on a shared
+        // device — log loudly.
+        NSLog(@"[aaoracled] WARNING: sentinel forge-CLEAR failed: %@ — a stale "
+              @"forced identity may remain armed in devicecheckd", fullErrorDump(err));
+    }
 }
 
 #pragma mark - HTTP plumbing
@@ -348,6 +416,12 @@ static Resp handleCreateKey(NSDictionary *body) {
     clearForgeAppId();
     if (!keyId) return Err(502, @"generateKey_failed", fullErrorDump(err));
 
+    // PORT (ios15): remember the mint-time identity so attest/assert can
+    // work without the offset-gated keychain listing (see gOracledKeyRegistry).
+    @synchronized (gOracledKeyRegistry) {
+        gOracledKeyRegistry[keyId] = @{@"appId": appId, @"environment": env};
+    }
+
     // Nothing stored. The key is now addressable two ways, and they are
     // different namespaces: by this keyId (POST /keys/{keyId}/attest) and by
     // its own opaque keychain label (GET /labels, DELETE /labels/{label}).
@@ -389,10 +463,24 @@ static Resp handleAttestKey(NSString *keyId, NSDictionary *body) {
         return Err(400, @"bad_request", @"clientDataHash must be 32 bytes (base64)");
 
     NSString *label = labelForKeyId(keyId);
-    if (!label)
-        return Err(404, @"unknown_key", @"no credential on this device matches that keyId");
-    NSString *env = environmentFromLabel(label);
-    if (!env) return Err(502, @"unknown_label_shape", label);
+    NSString *env = nil;
+    if (label) {
+        env = environmentFromLabel(label);
+        if (!env) return Err(502, @"unknown_label_shape", label);
+    } else {
+        // PORT (ios15): listing unavailable — fall back to the mint-time
+        // registry (see gOracledKeyRegistry).
+        @synchronized (gOracledKeyRegistry) {
+            env = gOracledKeyRegistry[keyId][@"environment"];
+        }
+        if (!env)
+            return Err(404, @"unknown_key",
+                       @"no credential on this device matches that keyId. "
+                       @"Note: this key was not found via the keychain-label "
+                       @"listing and was not minted by the currently running "
+                       @"daemon process — create a fresh key via POST /keys "
+                       @"and attest it.");
+    }
 
     setForgeAppId(appId, env);
     NSError *err = nil;
@@ -447,10 +535,24 @@ static Resp handleAssertKey(NSString *keyId, NSDictionary *body) {
         return Err(400, @"bad_request", @"clientDataHash must be 32 bytes (base64)");
 
     NSString *label = labelForKeyId(keyId);
-    if (!label)
-        return Err(404, @"unknown_key", @"no credential on this device matches that keyId");
-    NSString *env = environmentFromLabel(label);
-    if (!env) return Err(502, @"unknown_label_shape", label);
+    NSString *env = nil;
+    if (label) {
+        env = environmentFromLabel(label);
+        if (!env) return Err(502, @"unknown_label_shape", label);
+    } else {
+        // PORT (ios15): listing unavailable — fall back to the mint-time
+        // registry (see gOracledKeyRegistry).
+        @synchronized (gOracledKeyRegistry) {
+            env = gOracledKeyRegistry[keyId][@"environment"];
+        }
+        if (!env)
+            return Err(404, @"unknown_key",
+                       @"no credential on this device matches that keyId. "
+                       @"Note: this key was not found via the keychain-label "
+                       @"listing and was not minted by the currently running "
+                       @"daemon process — create a fresh key via POST /keys "
+                       @"and assert it.");
+    }
 
     setForgeAppId(appId, env);
     NSError *err = nil;
@@ -638,6 +740,7 @@ static void serve(void) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        gOracledKeyRegistry = [NSMutableDictionary dictionary];
         // No isSupported check at startup. It reports NO on this process while
         // every operation works — see the note at the top of this file. A
         // warning that fires on every single launch of a working daemon is

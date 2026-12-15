@@ -41,15 +41,16 @@
 #import <Security/Security.h>
 #import <string.h>
 
-// From libSandy (com.opa334.libsandy), the roothide fork. Declared inline
-// (matching ~/repositories/geoshim's Tweak.x) so no header install is needed.
-// We link with the symbol left UNDEFINED (-Wl,-U — no dev-stub .tbd was
-// available), which means dyld only binds it against whatever's ALREADY
-// loaded in the host process. Unlike an app process (where some other tweak
-// commonly already pulls libsandy.dylib in), devicecheckd never loads it on
-// its own -> calling this unbound symbol SIGABRTs devicecheckd (confirmed by
-// isolating the call). Fix: dlopen the real dylib explicitly first.
-extern int libSandy_applyProfile(const char *profileName);
+// libSandy (opa334 / roothide fork) is OPTIONAL in this port. Upstream
+// linked libSandy_applyProfile as an undefined symbol (-Wl,-U) and dlopened
+// the dylib in %ctor before calling it; that hard-crashes devicecheckd on
+// any device where the dylib is absent — which is exactly the case on plain
+// palera1n (rootless and rootful), where there is no sandyd at all. The port
+// therefore resolves the symbol with dlsym and treats a miss as "no sandbox
+// grant mechanism available": the XPC-sentinel forge backend (below) needs
+// no grant, so everything still works. On roothide-scheme builds (-DORACLED_
+// FORGE_FILE) the file backend + libSandy profile are compiled back in and
+// the dlsym path finds the real dylib exactly as upstream intended.
 
 // Set ONCE in %ctor (process-launch context). Calling libSandy_applyProfile
 // again per-request (from devicecheckd's background XPC handling queue)
@@ -249,8 +250,25 @@ static NSString *FakeBundleRecord_description(id self, SEL _cmd) {
 // so a BOOL-returning method like this gets its return value packed/read
 // with the wrong size. Give it a real, correctly-typed implementation
 // instead of relying on the catch-all for anything that matters.
+//
+// PORT (environment cross-check lever): upstream hooks AppAttestInternal's
+// generateEnvironmentByAppSigning to force dev vs prod — that hook needs a
+// per-build static offset, now DERIVED for iPad7,5 / 19H12 (see the offset
+// block below), so the real hook installs and is the PRIMARY environment
+// lever. This override remains as a cross-check, using upstream's own
+// documented record-path semantics (AGENTS.md "Environment selection": a
+// caller whose profile is NOT validated yields production — +0x8410 →
+// mov w21, #1 on 19H422 — which is why ordinary jailbreak-signed apps mint
+// production keys). So: no forge active -> YES (stock behavior); forge
+// armed with "development" -> YES; forge armed with "production" -> NO.
+// MUST VERIFY ON DEVICE: the real hook and this lever must agree on the
+// observed =d:/=p: label characters; the exact isProfileValidated->
+// environment mapping on 19H12 (and whether -isUPPValidated/-isBeta also
+// participate) is inferred from 19H422 analysis, not measured on 19H12.
 static BOOL FakeBundleRecord_isProfileValidated(id self, SEL _cmd) {
-    return YES;
+    NSString *env = OracledForcedEnvironment();
+    if (!env) return YES;   // unforged: stock behavior
+    return [env isEqualToString:@"development"];
 }
 // Discovered via an actual crash report (2026-09-08,
 // /var/mobile/Library/Logs/CrashReporter/devicecheckd-*.ips): the NEXT call
@@ -508,8 +526,10 @@ static id OracledFakeBundleRecordFor(NSString *forcedAppId) {
 // Both functions are PRIVATE (non-exported) symbols — dlsym can't find them
 // from our injected dylib, so we call them by address instead. The
 // addresses below are AppAttestInternal's own STATIC (dyld_shared_cache
-// preferred/unslid) vmaddrs, taken directly from Ghidra after importing the
-// framework out of this device's cache (iOS 15.8.8 / 19H422). At runtime we
+// preferred/unslid) vmaddrs. Upstream took theirs from Ghidra on a 19H422
+// cache; this port re-derived them for its 19H12 target straight from the
+// device's own dyld_shared_cache_arm64.symbols (see PORT STATUS below). At
+// runtime we
 // resolve the ACTUAL ASLR slide for AppAttestInternal via
 // `_dyld_get_image_vmaddr_slide` (found by matching the loaded image path)
 // rather than hardcoding a computed slide number — this is what the
@@ -519,12 +539,26 @@ static id OracledFakeBundleRecordFor(NSString *forcedAppId) {
 //
 // These are hardcoded static offsets into ONE specific dyld_shared_cache
 // build — they WILL break (wrong function called, or a bad address) on any
-// other iOS version. Exact device/build these were extracted from and are
-// still verified against: iPad5,1 (iPad mini 4, A8), iOS/iPadOS 15.8.8,
-// build 19H422.
-#define AAI_STATIC_getAllCredentialKeychainLabels    0x1c32d27d0UL
-#define AAI_STATIC_copy_keychain_item                0x1c32ce19cUL
-#define AAI_STATIC_deleteCredentialKeychainWithLabel 0x1c32d2728UL
+// other iOS version. Upstream's values were extracted from, and verified
+// against: iPad5,1 (iPad mini 4, A8), iOS/iPadOS 15.8.8, build 19H422.
+//
+// === PORT STATUS: OFFSETS DERIVED FOR THIS PORT'S TARGET ===
+// Target: iPad 6th generation (iPad7,5 / iPad7,6, A10 Fusion, arm64),
+// iOS/iPadOS 15.7, build 19H12 (confirmed on-device: hw.model iPad7,5,
+// ProductBuildVersion 19H12). The upstream 19H422 values referenced in the
+// comments are for a DIFFERENT cache build (iPad5,1, 15.8.8) and were NOT
+// reused — different build, different addresses (they sit a uniform 0x9000
+// below these). Derived for 19H12 per ../PORTING-NOTES.md §7 by parsing the
+// device's own dyld_shared_cache_arm64.symbols: each name resolves verbatim
+// in the cache string table, its nlist record is N_SECT / __text, and all
+// four vmaddrs are present in the cache symbol table. These are the
+// preferred/unslid vmaddrs (§7.2 step 4); AAI_LIVE adds the runtime slide.
+// On-device Frida cross-check (§7.3) + =d:/=p: label check remain as the
+// validation step. Call sites stay guarded by AAI_OFFSET_RESOLVED (0 =
+// cleanly disabled). NEVER guess offsets.
+#define AAI_STATIC_getAllCredentialKeychainLabels    0x1c32db7d0UL   // device=iPad7,5 build=19H12 (upstream 19H422: 0x1c32d27d0)
+#define AAI_STATIC_copy_keychain_item                0x1c32d719cUL   // device=iPad7,5 build=19H12 (upstream 19H422: 0x1c32ce19c)
+#define AAI_STATIC_deleteCredentialKeychainWithLabel 0x1c32db728UL   // device=iPad7,5 build=19H12 (upstream 19H422: 0x1c32d2728)
 // generateEnvironmentByAppSigning(audit_token_t *) -> int.
 // 0 == development, 1 == production. This single return value decides the
 // environment baked into the credential keychain label at generateKey time
@@ -533,11 +567,16 @@ static id OracledFakeBundleRecordFor(NSString *forcedAppId) {
 // targets via DebugSymbol.fromAddress; the 0/1 mapping was then confirmed by
 // overriding the return live with Frida and watching the minted label flip
 // from `=p:` to `=d:`. See AGENTS.md "Environment selection".
-#define AAI_STATIC_generateEnvironmentByAppSigning   0x1c32d1244UL
+#define AAI_STATIC_generateEnvironmentByAppSigning   0x1c32da244UL   // device=iPad7,5 build=19H12 (upstream 19H422: 0x1c32d1244). Now derived, so the real hook below installs and is the primary environment lever; the fake record's -isProfileValidated override remains as a cross-check (MUST VERIFY the two agree on-device — see its comment).
 
 typedef id (*OracledGetAllCredentialKeychainLabelsFn)(void);
 typedef long (*OracledCopyKeychainItemFn)(id service, id label, int *status, void **out);
 typedef int (*OracledDeleteCredentialKeychainWithLabelFn)(id label);
+
+// Guard used by every offset-dependent feature: an offset of 0 means "not
+// derived for this build" — refuse to call it rather than call a wrong
+// address. Each feature checks ITS OWN offset, not all four.
+#define AAI_OFFSET_RESOLVED(x) ((x) != 0)
 
 static intptr_t OracledAppAttestInternalSlide(void) {
     static intptr_t cachedSlide = 0;
@@ -607,6 +646,14 @@ static int OracledGenerateEnvironmentReplacement(void *auditToken) {
 // string and gets back whatever NSData/NSError the completion produces —
 // these hooks intercept BEFORE %orig and answer directly.
 static void OracledHandleListSEKeys(id completion) {
+    if (!AAI_OFFSET_RESOLVED(AAI_STATIC_getAllCredentialKeychainLabels)) {
+        NSError *err = [NSError errorWithDomain:@"xyz.regulad.oracled.se" code:-900
+                                        userInfo:@{NSLocalizedDescriptionKey:
+            @"AAI_STATIC_getAllCredentialKeychainLabels offset not derived for this OS build — see PORTING-NOTES.md"}];
+        void (^block)(id, id) = completion;
+        block(nil, err);
+        return;
+    }
     OracledGetAllCredentialKeychainLabelsFn fn =
         (OracledGetAllCredentialKeychainLabelsFn)AAI_LIVE(AAI_STATIC_getAllCredentialKeychainLabels);
     id labels = fn();
@@ -640,6 +687,13 @@ static void OracledHandleListSEKeys(id completion) {
 static void OracledHandleSignArbitraryKey(NSString *label, NSData *clientDataHash, id completion) {
     void (^block)(id, id) = completion;
 
+    if (!AAI_OFFSET_RESOLVED(AAI_STATIC_copy_keychain_item)) {
+        NSError *err = [NSError errorWithDomain:@"xyz.regulad.oracled.se" code:-900
+                                        userInfo:@{NSLocalizedDescriptionKey:
+            @"AAI_STATIC_copy_keychain_item offset not derived for this OS build — see PORTING-NOTES.md"}];
+        block(nil, err);
+        return;
+    }
     OracledCopyKeychainItemFn copyFn =
         (OracledCopyKeychainItemFn)AAI_LIVE(AAI_STATIC_copy_keychain_item);
     int status = -1;
@@ -695,6 +749,13 @@ static void OracledHandleSignArbitraryKey(NSString *label, NSData *clientDataHas
 static void OracledHandleDeleteArbitraryKey(NSString *label, id completion) {
     void (^block)(id, id) = completion;
 
+    if (!AAI_OFFSET_RESOLVED(AAI_STATIC_deleteCredentialKeychainWithLabel)) {
+        NSError *err = [NSError errorWithDomain:@"xyz.regulad.oracled.se" code:-900
+                                        userInfo:@{NSLocalizedDescriptionKey:
+            @"AAI_STATIC_deleteCredentialKeychainWithLabel offset not derived for this OS build — see PORTING-NOTES.md"}];
+        block(nil, err);
+        return;
+    }
     OracledDeleteCredentialKeychainWithLabelFn deleteFn =
         (OracledDeleteCredentialKeychainWithLabelFn)AAI_LIVE(AAI_STATIC_deleteCredentialKeychainWithLabel);
     int ok = deleteFn(label);
@@ -711,6 +772,47 @@ static void OracledHandleDeleteArbitraryKey(NSString *label, id completion) {
     NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"deleted": @YES}
                                                      options:0 error:&jsonErr];
     block(json, jsonErr);
+}
+
+// PORT: in-memory forced identity for the XPC-sentinel forge backend (see
+// OracledCompat.h / OracledDCCommon.h). Set/cleared ONLY from within
+// devicecheckd's own XPC handling (appAttestationAssert: hook below); read
+// by OracledForcedAppID()/OracledForcedEnvironment() in OracledDCCommon.h.
+// Same global-and-unscoped semantics as upstream's forge file: the sender
+// arms immediately before the call it wants forged and clears immediately
+// after.
+static NSString *gOracledForcedAppID = nil;
+static NSString *gOracledForcedEnv = nil;
+
+NSString *OracledInMemoryForcedAppID(void) { return gOracledForcedAppID; }
+NSString *OracledInMemoryForcedEnvironment(void) { return gOracledForcedEnv; }
+
+// kOracledSetForgePrefix payload: base64(JSON{"appId": <string>,
+// "environment": "development"|"production"}). Anything malformed decodes
+// to "no override" (nil), never to a garbage identity.
+static void OracledApplySentinelForge(NSString *b64Payload) {
+    NSData *json = [[NSData alloc] initWithBase64EncodedString:b64Payload options:0];
+    id obj = nil;
+    if (json.length)
+        obj = [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL];
+    if (![obj isKindOfClass:NSDictionary.class]) {
+        NSLog(@"[OracledDCPatch] sentinel forge: malformed payload, standing down");
+        gOracledForcedAppID = nil;
+        gOracledForcedEnv = nil;
+        return;
+    }
+    NSString *appId = ((NSDictionary *)obj)[kOracledForgeKeyAppID];
+    NSString *env = OracledNormalizeEnvironment(((NSDictionary *)obj)[kOracledForgeKeyEnvironment]);
+    if (![appId isKindOfClass:NSString.class] || !appId.length) {
+        NSLog(@"[OracledDCPatch] sentinel forge: no valid appId, standing down");
+        gOracledForcedAppID = nil;
+        gOracledForcedEnv = nil;
+        return;
+    }
+    gOracledForcedAppID = appId;
+    gOracledForcedEnv = env;
+    NSLog(@"[OracledDCPatch] sentinel forge ARMED: appId=%@ environment=%@",
+          appId, env ?: @"(devicecheckd decides)");
 }
 
 %hook DCClientHandler
@@ -743,6 +845,30 @@ static void OracledHandleDeleteArbitraryKey(NSString *label, id completion) {
 
 - (void)appAttestationAssert:(id)context keyId:(id)keyId clientDataHash:(id)hash completion:(id)completion {
     if ([keyId isKindOfClass:[NSString class]]) {
+        // PORT: XPC-sentinel forge backend — arm/clear the in-memory forced
+        // identity. Checked first; answered entirely in-process (no %orig).
+        if ([keyId hasPrefix:kOracledSetForgePrefix]) {
+            NSLog(@"[OracledDCPatch] intercepted Assert: sentinel forge-set");
+            OracledApplySentinelForge([keyId substringFromIndex:kOracledSetForgePrefix.length]);
+            NSError *jsonErr = nil;
+            NSData *json = [NSJSONSerialization dataWithJSONObject:
+                @{@"forged": gOracledForcedAppID ?: @"", @"environment": gOracledForcedEnv ?: @""}
+                options:0 error:&jsonErr];
+            void (^block)(id, id) = completion;
+            block(json, jsonErr);
+            return;
+        }
+        if ([keyId isEqualToString:kOracledClearForgeSentinel]) {
+            NSLog(@"[OracledDCPatch] intercepted Assert: sentinel forge-cleared");
+            gOracledForcedAppID = nil;
+            gOracledForcedEnv = nil;
+            NSError *jsonErr = nil;
+            NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"cleared": @YES}
+                                                           options:0 error:&jsonErr];
+            void (^block)(id, id) = completion;
+            block(json, jsonErr);
+            return;
+        }
         if ([keyId isEqualToString:kOracledListSEKeysSentinel]) {
             NSLog(@"[OracledDCPatch] intercepted Assert: listing all SE-resident credential keys");
             OracledHandleListSEKeys(completion);
@@ -774,9 +900,17 @@ static void OracledHandleDeleteArbitraryKey(NSString *label, id completion) {
 %end
 
 %ctor {
+    // libSandy is OPTIONAL in this port (plain palera1n has no sandyd):
+    // dlopen the dylib, dlsym the entry point, and record why we skipped if
+    // either is missing. Never call through an unresolved pointer.
     void *h = dlopen("/usr/lib/libsandy.dylib", RTLD_NOW);
-    gSandyResult = h ? libSandy_applyProfile("OracledDCPatch") : -1;
-    NSLog(@"[OracledDCPatch] loaded into %@, dlopen=%p, libSandy_applyProfile = %d",
+    if (!h) h = dlopen("/usr/lib/libsandy.dylib", RTLD_NOW | RTLD_GLOBAL);
+    if (!h) h = dlopen("/var/jb/usr/lib/libsandy.dylib", RTLD_NOW); // roothide-on-palera1n-style layouts, best effort
+    int (*applyProfile)(const char *) = h ? dlsym(h, "libSandy_applyProfile") : NULL;
+    gSandyResult = applyProfile ? applyProfile("OracledDCPatch") : (h ? -2 : -1);
+    NSLog(@"[OracledDCPatch] loaded into %@, dlopen=%p, libSandy_applyProfile = %d "
+          @"(-1 = no dylib, -2 = no symbol; both are fine on plain palera1n — "
+          @"the XPC-sentinel forge backend needs no sandbox grant)",
           NSProcessInfo.processInfo.processName, h, gSandyResult);
 
     // Environment forgery. Resolved through dyld's own reported slide, same
@@ -786,7 +920,21 @@ static void OracledHandleDeleteArbitraryKey(NSString *label, id completion) {
     // precisely the "config surface that lies" failure this work exists to
     // remove. Verify with GET /keys: the label's p/d character is the ground
     // truth, and needs no attestation or network round trip to read.
-    uintptr_t envSlide = OracledAppAttestInternalSlide();
+    //
+    // PORT: the offset is now derived for 19H12 (see the offset block), so
+    // this hook IS installed and is the primary environment lever. The fake
+    // record's -isProfileValidated override remains as a cross-check (see
+    // its comment); the two must agree on-device. (If the offset were ever
+    // reset to 0, this hook would not install and selection would fall back
+    // to that override.)
+    if (!AAI_OFFSET_RESOLVED(AAI_STATIC_generateEnvironmentByAppSigning)) {
+        NSLog(@"[OracledDCPatch] WARNING: generateEnvironmentByAppSigning offset not "
+              @"derived for this OS build; environment forgery NOT installed — falling "
+              @"back to OracledFakeBundleRecord -isProfileValidated (MUST VERIFY its "
+              @"dev/prod semantics on-device; see PORTING-NOTES.md)");
+    }
+    uintptr_t envSlide = AAI_OFFSET_RESOLVED(AAI_STATIC_generateEnvironmentByAppSigning)
+                       ? OracledAppAttestInternalSlide() : 0;
     if (envSlide == 0) {
         NSLog(@"[OracledDCPatch] WARNING: AppAttestInternal slide unresolved; "
               @"environment forgery NOT installed");

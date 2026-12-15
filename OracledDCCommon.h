@@ -1,8 +1,25 @@
 #import <Foundation/Foundation.h>
-#import <roothide.h>
+#import "OracledCompat.h"
 
-// Shared file-based protocol between `oracled` (the client daemon, writes)
-// and this tweak (injected into devicecheckd, reads).
+// Shared protocol between `aaoracled` (the client daemon, the sender) and
+// this tweak (injected into devicecheckd, the receiver).
+//
+// PORT (iOS 15.7 / iPad7,5 / palera1n) — TWO BACKENDS carry the forced
+// identity, because plain palera1n has no libSandy to grant the sandboxed
+// devicecheckd a file read (see OracledCompat.h):
+//
+//   1. XPC-sentinel backend (PRIMARY, always compiled in): the sender
+//      smuggles the forced appId/environment through the existing
+//      appAttestationAssert:keyId:clientDataHash:completion: XPC selector
+//      as a sentinel keyId string, exactly like upstream's list/sign/delete
+//      sentinels. The tweak keeps it in process memory. Needs NO filesystem
+//      access, NO sandbox grant, NO new IPC surface — works on plain
+//      palera1n rootless/rootful and roothide alike.
+//   2. File backend (SECONDARY, compiled in only when ORACLED_FORGE_FILE is
+//      defined, i.e. roothide-scheme builds): upstream's mechanism, kept for
+//      feature parity with the roothide package.
+//
+// Upstream's original file-based rationale, preserved for the file backend:
 //
 // devicecheckd is sandboxed — confirmed by direct open()/write() probes from
 // inside its own process: reads outside its container return ENOENT
@@ -52,8 +69,14 @@
 // mysteriously does nothing" — indistinguishable from the mechanism being
 // broken. Not worth the cosmetics; rename it only alongside a deliberate
 // on-device re-verification of the sandbox grant.
+#ifdef ORACLED_FORGE_FILE
 #define kOracledForgePath \
     jbroot(@"/var/mobile/Library/Preferences/xyz.regulad.aaoracled.forge-appid.txt")
+#else
+// File backend compiled out (plain palera1n builds). Spellings that used to
+// reference this macro are compiled out with #ifdef ORACLED_FORGE_FILE too.
+#define kOracledForgePath NULL
+#endif
 
 // Keys inside the forge plist. Shared by both sides — never re-spell these as
 // literals in oracled.m or Tweak.x (see the drift lesson in AGENTS.md).
@@ -80,8 +103,38 @@ static NSString *const kOracledListSEKeysSentinel = @"__oracled_list_se_keys__";
 static NSString *const kOracledRawLabelSignPrefix = @"__oracled_sign_raw_label__:";
 static NSString *const kOracledRawLabelDeletePrefix = @"__oracled_delete_raw_label__:";
 
+// PORT ADDITIONS — XPC-sentinel forge backend (see OracledCompat.h).
+// Set-Forge payload: kOracledSetForgePrefix + base64(JSON{"appId":...,
+// "environment":...}). JSON (not tab/split strings) so an appId containing
+// any printable character survives intact; the tweak validates the decoded
+// shape and rejects anything malformed (same "fail as no-override" direction
+// as the file backend).
+static NSString *const kOracledSetForgePrefix = @"__oracled_set_forge__:";
+static NSString *const kOracledClearForgeSentinel = @"__oracled_clear_forge__";
+
+// In-memory forced identity, held inside devicecheckd by the tweak
+// (Tweak.x). Only the tweak TU declares ORACLED_IN_TWEAK (Makefile); the
+// daemon TU gets nil-returning stubs so it links without the tweak's
+// symbols. Semantics match the file backend exactly: presence = force,
+// absence = pass through; GLOBAL and UNSCOPED at the devicecheckd level —
+// the sender must clear immediately after the call it armed (same caveat as
+// upstream's write-then-clear design).
+#ifdef ORACLED_IN_TWEAK
+NSString *OracledInMemoryForcedAppID(void);
+NSString *OracledInMemoryForcedEnvironment(void);
+#else
+static inline NSString *OracledInMemoryForcedAppID(void) { return nil; }
+static inline NSString *OracledInMemoryForcedEnvironment(void) { return nil; }
+#endif
+
 static inline NSString *OracledForcedAppID(void) {
-    // File-based, scoped per request by oracled (see oracled.m setForgeAppId/
+    // 1) XPC-sentinel backend (in-memory, set by the tweak's assert hook).
+    NSString *inMem = OracledInMemoryForcedAppID();
+    if (inMem) return inMem;
+
+    // 2) File backend (roothide-scheme builds only).
+#ifdef ORACLED_FORGE_FILE
+    // Scoped per request by aaoracled (see oracled.m setForgeAppId/
     // clearForgeAppId). IMPORTANT: this override is GLOBAL and UNSCOPED at
     // the devicecheckd level — it affects every caller devicecheckd services
     // while the file is present, not just the one request under test. Never
@@ -97,13 +150,12 @@ static inline NSString *OracledForcedAppID(void) {
 
     NSString *appId = forge[kOracledForgeKeyAppID];
     if (![appId isKindOfClass:NSString.class]) return nil;
-    // Trimmed defensively: a hand-edited plist can still carry stray
-    // whitespace inside the <string>, and an App ID never legitimately has
-    // any. Everything else that used to need parsing is now the plist
-    // reader's problem, not ours.
     appId = [appId stringByTrimmingCharactersInSet:
                  NSCharacterSet.whitespaceAndNewlineCharacterSet];
     return appId.length ? appId : nil;
+#else
+    return nil;
+#endif
 }
 
 // The forced App Attest environment, or nil for "don't override — let
@@ -116,15 +168,26 @@ static inline NSString *OracledForcedAppID(void) {
 // defaulted to "development" would quietly re-stamp the environment of every
 // other app's key minted while the file exists. nil is the only safe
 // interpretation of "I don't understand this".
+// Normalize through one helper so both backends share the strict
+// "only development/production, anything else is nil" contract.
+static inline NSString *OracledNormalizeEnvironment(NSString *raw) {
+    if (![raw isKindOfClass:NSString.class]) return nil;
+    raw = [[raw stringByTrimmingCharactersInSet:
+               NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+    if ([raw isEqualToString:@"production"]) return @"production";
+    if ([raw isEqualToString:@"development"]) return @"development";
+    return nil;
+}
+
 static inline NSString *OracledForcedEnvironment(void) {
+    NSString *inMem = OracledInMemoryForcedEnvironment();
+    if (inMem) return OracledNormalizeEnvironment(inMem);
+
+#ifdef ORACLED_FORGE_FILE
     NSDictionary *forge = [NSDictionary dictionaryWithContentsOfFile:kOracledForgePath];
     if (![forge isKindOfClass:NSDictionary.class]) return nil;
-
-    NSString *env = forge[kOracledForgeKeyEnvironment];
-    if (![env isKindOfClass:NSString.class]) return nil;
-    env = [[env stringByTrimmingCharactersInSet:
-                NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
-    if ([env isEqualToString:@"production"]) return @"production";
-    if ([env isEqualToString:@"development"]) return @"development";
+    return OracledNormalizeEnvironment(forge[kOracledForgeKeyEnvironment]);
+#else
     return nil;
+#endif
 }

@@ -4,11 +4,20 @@
 <plist version="1.0">
 <dict>
   <!--
+    PORT STATUS: OPTIONAL / ROOTHIDE-ONLY. This profile is only useful on a
+    jailbreak that runs sandyd + the libSandy fork (Dopamine/roothide).
+    Plain palera1n (rootless or rootful) has NO sandyd, so this file is inert
+    there — the tweak's dlopen+dlsym of libSandy_applyProfile simply finds
+    nothing and the XPC-sentinel forge backend (no file access at all) carries
+    the forced identity instead. It is kept so a roothide-scheme build of this
+    same tree keeps upstream's file-backend behavior.
+
+    Original (upstream) rationale:
     libSandy profile granting devicecheckd (sandboxed; confirmed via direct
     open()/write() probes returning ENOENT/EPERM for arbitrary paths including
-    /tmp) read access to the one namespaced file `oracled` uses to hand it a
+    /tmp) read access to the one namespaced file `aaoracled` uses to hand it a
     forced App ID. Applied via libSandy_applyProfile("OracledDCPatch") from
-    this tweak's %ctor (see ~/repositories/geoshim's identical pattern).
+    this tweak's %ctor.
 
     roothide caveat (per GeoShim prior art): the roothide libSandy fork
     jbroot()s each extension path before issuing it, and devicecheckd (a

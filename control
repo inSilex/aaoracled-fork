@@ -1,9 +1,9 @@
 Package: xyz.regulad.aaoracled
-Name: aaoracled
-Version: 0.3.0
-Architecture: iphoneos-arm64e
-Description: On-device App Attest oracle. Patches devicecheckd's DCClientHandler to accept a caller-supplied App ID for App Attest, regardless of the calling process's code-signing legitimacy, and installs the aaoracled CLI/daemon that drives DCAppAttestService directly via a REST API.
-Maintainer: regulad
-Author: regulad
+Name: aaoracled-ios15-port
+Version: 0.3.3-port3
+Architecture: iphoneos-arm64
+Description: iOS 15.7 / palera1n port of the on-device App Attest oracle. Patches devicecheckd's DCClientHandler to accept a caller-supplied App ID for App Attest, regardless of the calling process's code-signing legitimacy, and installs the aaoracled CLI/daemon that drives DCAppAttestService via a REST API on 127.0.0.1:8181. Identity forging rides an XPC-sentinel channel (no libSandy/sandbox-grant needed).
+Maintainer: port
+Author: regulad (upstream), ported for iPad7,5 / iOS 15.7 / palera1n
 Section: Tweaks
-Depends: ellekit, com.opa334.libsandy
+Depends: ellekit
